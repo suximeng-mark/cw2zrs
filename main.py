@@ -2670,6 +2670,19 @@ class Plugin(CW2Plugin):
             pass
         return Path.home()
 
+    def _schedule_note(self, day: date, partner: str = "") -> str:
+        """排班行的备注文本（值日表导出、排班速查、日历导出共用）。"""
+        holiday = self._holiday_name(day)
+        if holiday:
+            note = f"假期：{holiday}"
+        elif day.weekday() >= 5:
+            note = "周末"
+        else:
+            note = ""
+        if partner:
+            note = f"{note} · 与 {partner} 合并计 1 档" if note else f"与 {partner} 合并计 1 档"
+        return note
+
     def _build_schedule_rows(
         self, start_day: date, weeks: int
     ) -> List[Dict[str, str]]:
@@ -2696,17 +2709,8 @@ class Plugin(CW2Plugin):
 
             members_text = member_lines[idx]
 
-            holiday = self._holiday_name(day)
-            if holiday:
-                note = f"假期：{holiday}"
-            elif day.weekday() >= 5:
-                note = "周末"
-            else:
-                note = ""
-
             partner = partner_map.get(day.isoformat(), "")
-            if partner:
-                note = f"{note} · 与 {partner} 合并计 1 档" if note else f"与 {partner} 合并计 1 档"
+            note = self._schedule_note(day, partner)
 
             # 轮次：步长 > 1 时同一组内多天共享一个「值日次数」
             period = f"{slots + 1}"
@@ -3291,4 +3295,217 @@ tr.weekend td {{ background: #F4F4F7; color: #777; }}
             }
         except Exception as e:
             logger.error(f"[值日生] 值日表导出失败: {e}")
+            return {"ok": False, "msg": str(e)}
+
+    # ------------------------------------------- member schedule / calendar
+    def _clamp_schedule_weeks(self, weeks: Any) -> int:
+        """周数入参归一化（QML 可能传来字符串或越界值）。"""
+        try:
+            weeks = int(weeks)
+        except (ValueError, TypeError):
+            weeks = 4
+        return max(1, min(self.SCHEDULE_MAX_WEEKS, weeks))
+
+    def _member_schedule_days(self, name: str, weeks: int) -> List[Dict[str, Any]]:
+        """未来 weeks 周里某成员的值日日期，与值日表导出共用同一套轮换计算。
+
+        只按「该成员属于当天的组」判定；本轮临时任务调整只作用于今天，
+        不外推到未来排班，所以这里取的是成员的常驻任务。
+        """
+        groups = self._groups
+        if not groups or not name:
+            return []
+        n = len(groups)
+        step = self._slot_days
+        offset = self._manual_offset
+        start_day = date.today()
+        series = self._units_series(start_day, weeks * 7)
+        partner_map = self._merge_partner_map()
+
+        # 每组只需算一次：该成员是否在此组、任务是什么、整组的成员文本
+        matched = [False] * n
+        tasks = [""] * n
+        member_lines = [""] * n
+        for i, group in enumerate(groups):
+            for member in group.members:
+                if member.name == name:
+                    matched[i] = True
+                    tasks[i] = member.task
+                    break
+            member_lines[i] = self._member_line(group, empty_text="（无成员）")
+        if not any(matched):
+            return []
+
+        one = timedelta(days=1)
+        day = start_day
+        rows: List[Dict[str, Any]] = []
+        for k, units in enumerate(series):
+            slots = units // step if step > 1 else units
+            idx = (slots + offset) % n
+            if matched[idx]:
+                iso = day.isoformat()
+                rows.append({
+                    "date": iso,
+                    "weekday": self.WEEKDAY_CN[day.weekday()],
+                    "group": groups[idx].name,
+                    "task": tasks[idx],
+                    "members": member_lines[idx],
+                    "note": self._schedule_note(day, partner_map.get(iso, "")),
+                    "inDays": k,
+                })
+            day += one
+        return rows
+
+    @Slot(str, int, result="QVariant")
+    def get_member_schedule(self, name: str, weeks: int = 4) -> Dict[str, Any]:
+        """设置页「排班速查」的数据源；结构固定，QML 无需判 undefined。"""
+        name = (name or "").strip()
+        weeks = self._clamp_schedule_weeks(weeks)
+        empty = {
+            "ok": False, "name": name, "weeks": weeks,
+            "days": [], "total": 0, "next": "", "msg": "",
+        }
+        if not self._groups:
+            empty["msg"] = "请先创建值日小组"
+            return empty
+        if not name:
+            empty["msg"] = "请先选择成员"
+            return empty
+        days = self._member_schedule_days(name, weeks)
+        if not days:
+            empty["msg"] = f"未来 {weeks} 周内没有 {name} 的值日安排"
+            return empty
+        return {
+            "ok": True, "name": name, "weeks": weeks, "days": days,
+            "total": len(days), "next": days[0]["date"], "msg": "",
+        }
+
+    @staticmethod
+    def _ics_escape(value: Any) -> str:
+        """RFC 5545 TEXT：反斜杠 / 分号 / 逗号 / 换行转义。"""
+        text = str(value if value is not None else "")
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        return (
+            text.replace("\\", "\\\\")
+            .replace(";", "\\;")
+            .replace(",", "\\,")
+            .replace("\n", "\\n")
+        )
+
+    @staticmethod
+    def _ics_fold(line: str) -> List[str]:
+        """RFC 5545 折行：每行 ≤75 UTF-8 字节，续行以空格开头，不切断汉字。"""
+        if not line:
+            return [""]
+        chunks: List[str] = []
+        current = ""
+        size = 0
+        for ch in line:
+            width = len(ch.encode("utf-8"))
+            if size + width > 75:
+                chunks.append(current)
+                current = " " + ch  # 续行前导空格也计入 75 字节
+                size = 1 + width
+            else:
+                current += ch
+                size += width
+        chunks.append(current)
+        return chunks
+
+    def _write_schedule_ics(
+        self,
+        path: Path,
+        days: List[Dict[str, Any]],
+        name: str,
+        start_day: date,
+        weeks: int,
+    ) -> None:
+        """把某成员的值日日期写成全天事件的 .ics 日历（纯标准库）。
+
+        UID 由姓名 + 日期确定性生成，重复导出同一段排班时日历软件会更新
+        已有事件而不是叠出重复项。
+        """
+        stamp = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+        lines = [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "PRODID:-//Class Widgets 2//CW2 Duty Show//CN",
+            "CALSCALE:GREGORIAN",
+            "METHOD:PUBLISH",
+            f"X-WR-CALNAME:{self._ics_escape('值日日历 · ' + name)}",
+            f"X-WR-TIMEZONE:{self._ics_escape('Asia/Shanghai')}",
+        ]
+        for item in days:
+            day_str = item["date"]
+            compact = day_str.replace("-", "")
+            end = (
+                date.fromisoformat(day_str) + timedelta(days=1)
+            ).strftime("%Y%m%d")
+            key = f"cw2zrs/{name}/{day_str}"
+            uid = (
+                f"{compact}-{uuid.uuid5(uuid.NAMESPACE_URL, key).hex[:12]}"
+                "@com.studentondutyshow.com"
+            )
+            group = item["group"]
+            desc = "\n".join(
+                p for p in (
+                    f"任务：{item['task']}" if item["task"] else "",
+                    f"小组：{group}",
+                    f"同组：{item['members']}",
+                    f"备注：{item['note']}" if item["note"] else "",
+                ) if p
+            )
+            lines.extend([
+                "BEGIN:VEVENT",
+                f"UID:{uid}",
+                f"DTSTAMP:{stamp}",
+                f"DTSTART;VALUE=DATE:{compact}",
+                f"DTEND;VALUE=DATE:{end}",
+                f"SUMMARY:{self._ics_escape(f'值日 · {name}（{group}）')}",
+                f"DESCRIPTION:{self._ics_escape(desc)}",
+                f"CATEGORIES:{self._ics_escape('值日')}",
+                "TRANSP:TRANSPARENT",
+                "END:VEVENT",
+            ])
+        lines.extend([
+            f"X-WR-CALDESC:{self._ics_escape(f'未来 {weeks} 周（{start_day.isoformat()} 起）值日安排')}",
+            "END:VCALENDAR",
+        ])
+        folded = [piece for line in lines for piece in self._ics_fold(line)]
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write("\r\n".join(folded) + "\r\n")
+
+    @Slot(str, int, str, result="QVariant")
+    def export_member_calendar(
+        self, name: str, weeks: int = 4, out_dir: str = ""
+    ) -> Dict[str, Any]:
+        """导出某成员未来值日安排的 .ics 日历文件，可导入手机 / Outlook 日历。"""
+        name = (name or "").strip()
+        weeks = self._clamp_schedule_weeks(weeks)
+        if not name:
+            return {"ok": False, "msg": "请先选择成员"}
+        days = self._member_schedule_days(name, weeks)
+        if not days:
+            return {"ok": False, "msg": f"未来 {weeks} 周内没有 {name} 的值日安排"}
+        try:
+            start_day = date.today()
+            safe = re.sub(r'[\\/:*?"<>|]', "_", name)[:40] or "成员"
+            target = str(out_dir or "").strip()
+            out_dir_path = (
+                Path(os.path.expanduser(target)) if target else self._desktop_dir()
+            )
+            out_dir_path.mkdir(parents=True, exist_ok=True)
+            path = out_dir_path / f"值日日历_{safe}_{start_day.isoformat()}起_{weeks}周.ics"
+            self._write_schedule_ics(path, days, name, start_day, weeks)
+            logger.info(f"[值日生] 值日日历已导出：{path.name}（{len(days)} 天）")
+            return {
+                "ok": True,
+                "count": len(days),
+                "msg": (
+                    f"已导出到：{out_dir_path}\n{path.name}\n"
+                    f"共 {len(days)} 天值日，可导入手机 / Outlook 日历"
+                ),
+            }
+        except Exception as e:
+            logger.error(f"[值日生] 值日日历导出失败: {e}")
             return {"ok": False, "msg": str(e)}

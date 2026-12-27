@@ -196,7 +196,14 @@ PluginPage {
     property string pendingImportPath: ""
     // 值日表导出：待用周数 + 结果写入目标
     property int pendingWeeks: 4
-    property string scheduleSink: "schedule"    // schedule / configTable
+    property string scheduleSink: "schedule"    // schedule / configTable / calendar
+
+    // 排班速查：按成员查未来值日日期，并可导出 .ics 日历
+    property string calMember: ""
+    property int calWeeks: 4
+    property int calLimit: 30         // 速查列表单页显示上限，可「显示更多」
+    property var memberSchedule: { "ok": false, "name": "", "weeks": 4,
+                                   "days": [], "total": 0, "next": "", "msg": "" }
 
     // 导航：当前激活页索引
     property int currentPage: 0
@@ -208,7 +215,8 @@ PluginPage {
         { title: qsTr("请假管理"), icon: "ic_fluent_person_prohibited_20_regular" },
         { title: qsTr("历史记录"), icon: "ic_fluent_history_20_regular" },
         { title: qsTr("实验性功能"), icon: "ic_fluent_alert_20_regular" },
-        { title: qsTr("备份 / 迁移"), icon: "ic_fluent_arrow_import_20_regular" }
+        { title: qsTr("备份 / 迁移"), icon: "ic_fluent_arrow_import_20_regular" },
+        { title: qsTr("排班速查"), icon: "ic_fluent_calendar_ltr_20_regular" }
     ]
 
     function pairStyleIndex() {
@@ -270,6 +278,51 @@ PluginPage {
         root.scheduleSink = sink === undefined ? "schedule" : sink
         folderDialog.title = qsTr("选择导出目录（未来 %1 周）").arg(weeks)
         folderDialog.open()
+    }
+
+    // 全部成员姓名去重（供排班速查下拉）
+    function allMemberNames() {
+        var out = []
+        var seen = {}
+        for (var i = 0; i < root.groupsData.length; i++) {
+            var ms = root.groupsData[i].members || []
+            for (var j = 0; j < ms.length; j++) {
+                var nm = String(ms[j].name || "").trim()
+                if (nm && !seen[nm]) { seen[nm] = true; out.push(nm) }
+            }
+        }
+        return out
+    }
+
+    function loadMemberSchedule() {
+        if (!root.backend) return
+        var names = root.allMemberNames()
+        if (names.indexOf(root.calMember) < 0)
+            root.calMember = names.length > 0 ? names[0] : ""
+        root.memberSchedule = root.backend.get_member_schedule(root.calMember, root.calWeeks)
+    }
+
+    function applyCalMember(name) {
+        root.calMember = name || ""
+        root.loadMemberSchedule()
+    }
+
+    function applyCalWeeks(w) {
+        root.calWeeks = w
+        root.calLimit = 30
+        root.loadMemberSchedule()
+    }
+
+    function visibleCalDays() {
+        return (root.memberSchedule.days || []).slice(0, root.calLimit)
+    }
+
+    function requestCalendarFolder() {
+        if (!root.memberSchedule.ok) {
+            root.setResult(calendarResultText, qsTr("当前成员没有可导出的值日安排"), false)
+            return
+        }
+        root.requestScheduleFolder(root.calWeeks, "calendar")
     }
 
     // ===== 显示设置 =====
@@ -351,7 +404,7 @@ PluginPage {
         root.refreshTodayStats()
         root.loadProfiles()
         root.loadHistoryData()
-        root.bumpEdit()
+        root.bumpEdit()   // 同时刷新排班速查
     }
 
     function refreshTodayStats() {
@@ -361,7 +414,10 @@ PluginPage {
         root.weekSchedule = root.backend.get_week_schedule()
     }
 
-    function bumpEdit() { root.editRev++ }
+    function bumpEdit() {
+        root.editRev++
+        root.loadMemberSchedule()
+    }
 
     // 分组数据整体替换后（加载 / 导入 / 删组），保证当前组索引仍在范围内
     onGroupsDataChanged: root.clampGroupIndex()
@@ -3346,6 +3402,129 @@ PluginPage {
                 }
 
             }
+
+            // =====================================================
+            // 页面 8：排班速查（按成员查未来值日 + .ics 日历导出）
+            // =====================================================
+            ColumnLayout {
+                visible: root.currentPage === 8
+                spacing: 12
+                Layout.fillWidth: true
+
+                SettingCard {
+                    Layout.fillWidth: true
+                    icon.name: "ic_fluent_calendar_ltr_20_regular"
+                    title: qsTr("谁哪天值日")
+                    description: qsTr("按成员查未来值日日期，结果与值日表导出完全一致（含假期、周末与临时合并标记）")
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            Label { text: qsTr("成员"); opacity: 0.7; font.pixelSize: 12 }
+                            ComboBox {
+                                Layout.preferredWidth: 160
+                                model: root.allMemberNames()
+                                currentIndex: Math.max(0, root.allMemberNames().indexOf(root.calMember))
+                                onActivated: root.applyCalMember(root.allMemberNames()[index])
+                            }
+                            Item { Layout.fillWidth: true }
+                            WeekButton { weeks: 2; accent: root.calWeeks === 2; onPicked: root.applyCalWeeks(w) }
+                            WeekButton { weeks: 4; accent: root.calWeeks === 4; onPicked: root.applyCalWeeks(w) }
+                            WeekButton { weeks: 12; accent: root.calWeeks === 12; onPicked: root.applyCalWeeks(w) }
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: root.memberSchedule.ok
+                                  ? qsTr("未来 %1 周共 %2 天值日　·　最近一次：%3")
+                                        .arg(root.calWeeks).arg(root.memberSchedule.total)
+                                        .arg(root.memberSchedule.next)
+                                  : root.memberSchedule.msg
+                            font.pixelSize: 12
+                            opacity: root.memberSchedule.ok ? 0.8 : 0.55
+                            wrapMode: Text.WordWrap
+                        }
+
+                        Repeater {
+                            model: root.visibleCalDays()
+
+                            delegate: RowLayout {
+                                id: calRow
+                                required property var modelData
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                Text {
+                                    Layout.preferredWidth: 142
+                                    text: calRow.modelData.date + "  " + calRow.modelData.weekday
+                                    font.pixelSize: 12
+                                    opacity: calRow.modelData.inDays === 0 ? 0.95 : 0.6
+                                }
+                                Text {
+                                    text: calRow.modelData.group
+                                    font.pixelSize: 12
+                                    font.bold: true
+                                }
+                                Text {
+                                    text: calRow.modelData.task
+                                    font.pixelSize: 12
+                                    opacity: 0.75
+                                }
+                                Text {
+                                    visible: calRow.modelData.note.length > 0
+                                    text: calRow.modelData.note
+                                    font.pixelSize: 11
+                                    color: "#E5A100"
+                                    elide: Text.ElideRight
+                                }
+                                Item { Layout.fillWidth: true }
+                                Text {
+                                    text: calRow.modelData.inDays === 0
+                                          ? qsTr("今天") : qsTr("%1 天后").arg(calRow.modelData.inDays)
+                                    font.pixelSize: 11
+                                    opacity: 0.55
+                                }
+                            }
+                        }
+
+                        Button {
+                            visible: (root.memberSchedule.days || []).length > root.calLimit
+                            text: qsTr("显示更多（共 %1 天）").arg(root.memberSchedule.total)
+                            onClicked: root.calLimit += 30
+                        }
+                    }
+                }
+
+                SettingCard {
+                    Layout.fillWidth: true
+                    icon.name: "ic_fluent_calendar_week_numbers_20_regular"
+                    title: qsTr("导出日历 (.ics)")
+                    description: qsTr("把该成员未来的值日生成全天日历事件，可导入手机日历 / Outlook；重复导出会更新已有事件，不会叠出重复项")
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Button {
+                                text: qsTr("导出 %1 的日历到…").arg(root.calMember || qsTr("（未选成员）"))
+                                enabled: root.memberSchedule.ok
+                                onClicked: root.requestCalendarFolder()
+                            }
+                            Item { Layout.fillWidth: true }
+                        }
+
+                        ResultText { id: calendarResultText }
+                    }
+                }
+            }
         }
     }
 
@@ -3599,10 +3778,15 @@ PluginPage {
             var p = root.dialogPath(folderDialog)
             if (!p) return
 
-            var r = root.backend.export_schedule(root.pendingWeeks, p)
-            var sink = root.scheduleSink === "configTable" ? configTableResultText
-                                                           : scheduleResultText
-            root.setResult(sink, r.ok ? r.msg : qsTr("导出失败：") + r.msg, r.ok)
+            if (root.scheduleSink === "calendar") {
+                var rc = root.backend.export_member_calendar(root.calMember, root.pendingWeeks, p)
+                root.setResult(calendarResultText, rc.ok ? rc.msg : qsTr("导出失败：") + rc.msg, rc.ok)
+            } else {
+                var r = root.backend.export_schedule(root.pendingWeeks, p)
+                var sink = root.scheduleSink === "configTable" ? configTableResultText
+                                                               : scheduleResultText
+                root.setResult(sink, r.ok ? r.msg : qsTr("导出失败：") + r.msg, r.ok)
+            }
         }
     }
 
